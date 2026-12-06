@@ -220,6 +220,24 @@ final class FloatingPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override func cancelOperation(_ sender: Any?) { orderOut(nil) }  // Esc 로 닫기
 
+    /// 번역문(글 상자)에 포커스가 있으면 Esc 가 자동 완성으로 먹히므로, 창이 먼저 받아서 닫는다.
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, event.keyCode == 53,
+           event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
+            orderOut(nil)
+            if Job.logging { print("CLOSED[esc]"); fflush(stdout) }
+            return
+        }
+        super.sendEvent(event)
+    }
+
+    /// 맨 위에 띄우고 키보드 포커스도 가져온다. 다른 앱은 앞에 둔 채로(창만 키보드를 받는다).
+    func present() {
+        orderFrontRegardless()
+        makeKey()
+        if Job.logging { print("KEY[\(isKeyWindow)]"); fflush(stdout) }
+    }
+
     init(size: CGSize) {
         super.init(contentRect: CGRect(origin: .zero, size: size), styleMask: [.borderless, .nonactivatingPanel],
                    backing: .buffered, defer: false)
@@ -481,14 +499,14 @@ final class TranslationController {
         anchor = g.rect
         job.start(g.text)
         layout()
-        panel.orderFrontRegardless()
+        panel.present()
     }
 
     func showMessage(_ text: String, near: CGRect) {
         anchor = near
         job.message(text)
         layout()
-        panel.orderFrontRegardless()
+        panel.present()
     }
 
     private func layout() {
