@@ -7,6 +7,8 @@ import Carbon
 struct Grab {
     let text: String
     let rect: CGRect
+    /// 마우스가 있던 곳. 고른 글이 너무 커서 옆에 자리가 없을 때 이 근처에 창을 둔다.
+    var point: CGPoint? = nil
 }
 
 enum SelectionReader {
@@ -156,7 +158,9 @@ final class DragWatcher {
             guard let self, let s = SelectionReader.selected(pressedAt: start) else { return }
             let fallback = CGRect(x: min(start.x, up.x), y: min(start.y, up.y) - 10,
                                   width: max(abs(up.x - start.x), 2), height: abs(up.y - start.y) + 20)
-            self.onSelection?(Grab(text: s.text, rect: s.rect ?? fallback), up)
+            // 크롬 등은 가끔 엉뚱하게 큰 사각형을 준다. 마우스를 뗀 곳이 그 안에 없으면 끈 자리로 대신한다.
+            let rect = s.rect.flatMap { $0.insetBy(dx: -40, dy: -40).contains(up) ? $0 : nil } ?? fallback
+            self.onSelection?(Grab(text: s.text, rect: rect, point: up), up)
         }
     }
 }

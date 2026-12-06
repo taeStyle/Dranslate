@@ -162,12 +162,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         if let s = SelectionReader.selected() {
-            translation.show(Grab(text: s.text, rect: s.rect ?? near))
+            translation.show(Grab(text: s.text, rect: s.rect ?? near, point: mouse))
             return
         }
         Task { @MainActor in
             if let text = await SelectionReader.copySelection() {
-                translation.show(Grab(text: text, rect: near))
+                translation.show(Grab(text: text, rect: near, point: mouse))
             } else {
                 translation.showMessage(T("번역할 글을 먼저 드래그해서 골라 주세요.", "Select some text first, then try again."), near: near)
             }
@@ -177,7 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func translateFromService(_ text: String) {
         let mouse = NSEvent.mouseLocation
         let rect = SelectionReader.selected()?.rect ?? CGRect(x: mouse.x - 1, y: mouse.y - 10, width: 2, height: 20)
-        translation.show(Grab(text: text, rect: rect))
+        translation.show(Grab(text: text, rect: rect, point: mouse))
     }
 
     @objc private func openTrust() {
@@ -485,6 +485,7 @@ final class TranslationController {
     let job = Job()
     private let panel = FloatingPanel(size: CGSize(width: 380, height: 200))
     private var anchor = CGRect.zero
+    private var pointer: CGPoint?
     static let bodyFont = NSFont.systemFont(ofSize: 14)
     static let padding: CGFloat = 16
     /// 글 바깥 부분의 높이: 위 막대 44, 선 1, 글 위아래 여백 24, 아래 줄 30
@@ -497,6 +498,7 @@ final class TranslationController {
 
     func show(_ g: Grab) {
         anchor = g.rect
+        pointer = g.point
         job.start(g.text)
         layout()
         panel.present()
@@ -504,6 +506,7 @@ final class TranslationController {
 
     func showMessage(_ text: String, near: CGRect) {
         anchor = near
+        pointer = nil
         job.message(text)
         layout()
         panel.present()
@@ -511,12 +514,12 @@ final class TranslationController {
 
     private func layout() {
         let text = job.result.isEmpty ? (job.error ?? job.source) : job.result
-        let point = CGPoint(x: anchor.midX, y: anchor.midY)
+        let point = pointer ?? CGPoint(x: anchor.midX, y: anchor.midY)
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) ?? NSScreen.main else { return }
         let vf = screen.visibleFrame
         let size = Placement.size(textWidth: Self.width(text), textHeight: { Self.height(text, width: $0) },
                                   chrome: Self.chrome + (job.error != nil ? 34 : 0), padding: Self.padding, screen: vf)
-        let o = Placement.origin(size: size, beside: anchor, screen: vf)
+        let o = Placement.origin(size: size, beside: anchor, pointer: pointer, screen: vf)
         panel.setFrame(CGRect(origin: o, size: size), display: true)
     }
 

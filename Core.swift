@@ -67,8 +67,20 @@ enum Placement {
 
     /// 고른 글 바로 옆에 창을 둔다.
     /// 글이 화면 오른쪽 3분의 1 에 있으면 글의 왼쪽에, 왼쪽이나 가운데면 오른쪽에 둔다.
-    /// 그쪽에 자리가 없으면 반대쪽, 그래도 없으면 글 아래나 위에 둔다. 화면 밖으로는 나가지 않는다.
-    static func origin(size: CGSize, beside sel: CGRect, screen: CGRect, gap: CGFloat = 10) -> CGPoint {
+    /// 그쪽에 자리가 없으면 반대쪽, 그래도 없으면 글 아래나 위에 둔다.
+    /// 고른 글이 너무 커서 어디에도 자리가 없으면 마우스(pointer) 바로 옆에 둔다. 화면 밖으로는 나가지 않는다.
+    static func origin(size: CGSize, beside rawSel: CGRect, pointer: CGPoint? = nil, screen: CGRect, gap: CGFloat = 10) -> CGPoint {
+        func clamp(_ p: CGPoint) -> CGPoint {
+            CGPoint(x: min(max(p.x, screen.minX), screen.maxX - size.width),
+                    y: min(max(p.y, screen.minY), screen.maxY - size.height))
+        }
+        // 화면 밖으로 이어지는 부분(스크롤해서 안 보이는 곳)은 빼고 본다
+        let seen = rawSel.intersection(screen)
+        guard !seen.isNull, seen.width > 0 || seen.height > 0 else {
+            let p = pointer ?? CGPoint(x: screen.midX, y: screen.midY)
+            return clamp(CGPoint(x: p.x + gap * 2, y: p.y - gap * 2 - size.height))
+        }
+        let sel = seen
         let preferLeft = sel.midX > screen.minX + screen.width * 2 / 3
         let rightX = sel.maxX + gap
         let leftX = sel.minX - gap - size.width
@@ -83,7 +95,13 @@ enum Placement {
         if below >= screen.minY { return CGPoint(x: x, y: below) }
         let above = sel.maxY + gap
         if above + size.height <= screen.maxY { return CGPoint(x: x, y: above) }
-        return CGPoint(x: x, y: screen.minY)
+        // 고른 글이 화면을 거의 다 덮는다: 글 위에 겹치더라도 마우스 옆, 글을 끝낸 곳 근처에 둔다
+        let p = pointer ?? CGPoint(x: sel.maxX, y: sel.minY)
+        var px = p.x + gap * 2
+        if px + size.width > screen.maxX { px = p.x - gap * 2 - size.width }
+        var py = p.y - gap * 2 - size.height
+        if py < screen.minY { py = p.y + gap * 2 }
+        return clamp(CGPoint(x: px, y: py))
     }
 
     /// 손쉬운 사용 기능이 주는 사각형(왼쪽 위가 0)을 macOS 좌표(왼쪽 아래가 0)로 바꾼다.

@@ -62,6 +62,15 @@ import CoreGraphics
         let second = CGRect(x: 1512, y: 0, width: 1920, height: 1080)
         let s2 = Placement.origin(size: size, beside: CGRect(x: 1600, y: 500, width: 100, height: 20), screen: second)
         check(s2.x == 1710, "두 번째 모니터 왼쪽의 글은 오른쪽에")
+        // 화면을 거의 다 덮는 큰 선택: 화면 구석이 아니라 마우스 옆에
+        let huge = CGRect(x: 0, y: 0, width: 1512, height: 944)
+        let nearMouse = Placement.origin(size: size, beside: huge, pointer: CGPoint(x: 800, y: 600), screen: screen)
+        check(nearMouse == CGPoint(x: 820, y: 380), "큰 선택이면 마우스 오른쪽 아래에 (\(nearMouse))")
+        let nearRightEdge = Placement.origin(size: size, beside: huge, pointer: CGPoint(x: 1400, y: 100), screen: screen)
+        check(nearRightEdge == CGPoint(x: 980, y: 120), "오른쪽·아래에 자리가 없으면 마우스 왼쪽 위에 (\(nearRightEdge))")
+        // 스크롤해서 안 보이는 곳까지 이어진 선택은 보이는 부분만 본다
+        let tall = Placement.origin(size: size, beside: CGRect(x: 300, y: -2000, width: 500, height: 2600), screen: screen)
+        check(tall.x == 810 && tall.y == 400, "화면 밖으로 이어진 선택은 보이는 부분 옆에 (\(tall))")
         check(Placement.flip(CGRect(x: 10, y: 100, width: 50, height: 20), primaryHeight: 982) == CGRect(x: 10, y: 862, width: 50, height: 20), "왼쪽 위 기준 좌표를 뒤집는다")
 
         // 단축키
