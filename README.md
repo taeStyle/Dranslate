@@ -70,6 +70,10 @@ You need the Xcode command line tools.
 
 Copy `build/Dranslate.app` to your Applications folder. `./test.sh` runs the tests.
 
+## License
+
+[MIT](LICENSE)
+
 ---
 
 Built with [Claude Code](https://claude.com/claude-code).
