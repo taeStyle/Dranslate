@@ -2,6 +2,8 @@
 
 [English](README.md) | **한국어**
 
+**소개 페이지:** [itchworks.net/dranslate](https://itchworks.net/dranslate)
+
 맥에서 드래그해 고른 글을 번역해 주는 macOS 메뉴 막대 앱입니다. 웹 페이지, PDF, 문서 등 어디서든 글을 고르면 바로 옆 작은 창에 번역이 뜹니다. 이름은 *Drag*(드래그)와 *Translate*(번역)를 합친 말입니다.
 
 <img src="docs/screen-ko.png" width="640" alt="웹 페이지에서 영어 문장을 고르자 바로 옆 Dranslate 창에 한국어 번역과 전체 복사·선택 복사 버튼이 보이는 모습">

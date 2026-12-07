@@ -2,6 +2,8 @@
 
 **English** | [한국어](README.ko.md)
 
+**Website:** [itchworks.net/en/dranslate](https://itchworks.net/en/dranslate)
+
 A macOS menu bar app that translates the text you select. Drag over any text on your Mac, in a web page, a PDF or a document, and the translation opens in a small window right next to it. The name is *Drag* + *Translate*.
 
 <img src="docs/screen-en.png" width="640" alt="A web page with a Korean sentence selected, and the Dranslate window next to it showing the English translation with Copy All and Copy Selected buttons">
