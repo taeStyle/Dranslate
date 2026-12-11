@@ -39,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     static var shortcutTaken = false
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        Updates.start()
         NSApp.mainMenu = AppDelegate.editMenu()
         translation = TranslationController()
         bubble = BubbleController()
@@ -124,6 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let s = NSMenuItem(title: T("설정…", "Settings…"), action: #selector(openSettingsMenu), keyEquivalent: ",")
         s.target = self
         menu.addItem(s)
+        menu.addItem(Updates.menuItem())
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: T("\(appName) 종료", "Quit \(appName)"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
     }

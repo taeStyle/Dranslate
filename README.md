@@ -41,7 +41,7 @@ Dranslate follows your Mac's language: Korean on a Korean Mac, English everywher
 
 You need an Apple Silicon Mac with macOS 15 or later. So far it has only been tested on macOS 27.
 
-1. Download the zip file from [Releases](https://github.com/taeStyle/Dranslate/releases/latest), unzip it, and move `Dranslate.app` to your Applications folder.
+1. Download the DMG file from [Releases](https://github.com/taeStyle/Dranslate/releases/latest), open it, and drag `Dranslate.app` to the Applications folder. From then on the app tells you when a new version is out and can update itself.
 2. Open the app. It isn't signed with an Apple certificate, so macOS may block it. If it does, go to **System Settings → Privacy & Security** and click **Open Anyway**.
 3. Allow Dranslate under **System Settings → Privacy & Security → Accessibility**. macOS requires this for an app to read text you select in other apps.
 4. A speech bubble icon appears in the menu bar. Select some text and try it.
