@@ -90,7 +90,37 @@ import CoreGraphics
         let avail = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-flash-latest"]
         check(Gemini.resolve(choice: "auto", available: avail) == "gemini-3.5-flash-lite", "자동이면 가장 새 Flash-Lite")
         check(Gemini.resolve(choice: "auto", available: ["gemini-3.8-flash"]) == "gemini-3.8-flash", "Lite 가 없으면 Flash")
-        check(Gemini.resolve(choice: "auto", available: []) == "gemini-flash-latest", "목록이 없으면 최신 Flash 별명")
+        check(Gemini.resolve(choice: "auto", available: []) == "gemini-flash-lite-latest", "목록이 없으면 최신 Flash-Lite 별명")
+        check(Gemini.resolve(choice: "auto", available: ["gemini-3.1-flash-lite", "gemini-3.9-flash-lite-preview", "gemini-3.5-flash-lite"]) == "gemini-3.5-flash-lite", "순서와 상관없이 가장 새 안정판 Lite")
+        check(Gemini.resolve(choice: "auto", available: ["gemini-3.9-flash-lite-preview", "gemini-3.8-flash"]) == "gemini-3.9-flash-lite-preview", "안정판 Lite 가 없으면 시험판 Lite")
+        check(Gemini.resolve(choice: "auto", available: ["gemini-4-flash-preview", "gemini-3.8-flash"]) == "gemini-3.8-flash", "Lite 가 없으면 안정판 Flash")
+        check(Gemini.resolve(choice: "auto", available: ["gemini-4-flash-preview"]) == "gemini-flash-lite-latest", "시험판 Flash 만 있으면 별명")
+        let fb = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.9-flash-lite-preview"]
+        check(Gemini.fallback(current: "gemini-3.5-flash-lite", available: fb) == "gemini-3.1-flash-lite", "늦으면 다른 안정판 Lite 로")
+        check(Gemini.fallback(current: "gemini-3.8-flash", available: fb) == "gemini-3.5-flash-lite", "Flash 가 늦으면 Lite 로")
+        check(Gemini.fallback(current: "gemini-3.5-flash-lite", available: ["gemini-3.5-flash-lite"]) == "gemini-flash-lite-latest", "다른 Lite 가 없으면 별명")
+        check(Gemini.fallback(current: "gemini-flash-lite-latest", available: []) == nil, "바꿀 것이 없으면 nil")
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        check(Gemini.modelsStale(count: 0, checkedAt: now, now: now), "목록이 비었으면 다시 받는다")
+        check(Gemini.modelsStale(count: 3, checkedAt: nil, now: now), "받은 때를 모르면 다시 받는다")
+        check(!Gemini.modelsStale(count: 3, checkedAt: now - 2 * 86400, now: now), "이틀 전 목록은 그대로")
+        check(Gemini.modelsStale(count: 3, checkedAt: now - 8 * 86400, now: now), "8일 지난 목록은 다시 받는다")
+        let ri = Gemini.replyInstruction(target: "en", replyTo: "Hey, you free tonight?")
+        check(ri.contains("English") && ri.contains("tone") && ri.contains("translation only") && ri.hasSuffix("Hey, you free tonight?"), "답장 지시문에 언어, 말투, 받은 메시지")
+        func sys(_ d: Data) -> String {
+            let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any]
+            return (((o?["systemInstruction"] as? [String: Any])?["parts"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+        }
+        let rb = Gemini.body(text: "좋아, 8시에 봐", target: "en", thinking: nil, replyTo: "Wanna grab dinner? \"8pm\"")
+        check(sys(rb) == Gemini.replyInstruction(target: "en", replyTo: "Wanna grab dinner? \"8pm\"") && String(data: rb, encoding: .utf8)!.contains("좋아, 8시에 봐"), "답장 요청은 답장 지시문으로")
+        check(sys(Gemini.body(text: "좋아", target: "en", thinking: nil)) == Gemini.instruction(target: "en"), "보통 번역은 번역 지시문으로")
+        check(Gemini.finishReason(Data(#"{"candidates":[{"content":{"parts":[{"text":"."}]},"finishReason":"STOP"}]}"#.utf8)) == "STOP", "끝난 까닭 읽기")
+        check(Gemini.finishReason(Data(#"{"promptFeedback":{"blockReason":"SAFETY"}}"#.utf8)) == "BLOCKED:SAFETY", "막힌 까닭 읽기")
+        check(Gemini.finishReason(Data(#"{"candidates":[{"content":{"parts":[{"text":"a"}]}}]}"#.utf8)) == nil && Gemini.finishReason(Data("[DONE]".utf8)) == nil, "까닭이 없으면 nil")
+        let p1 = Data(#"{"models":[{"name":"models/gemini-3.1-flash-lite","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"abc"}"#.utf8)
+        let p2 = Data(#"{"models":[{"name":"models/gemini-3.5-flash-lite","supportedGenerationMethods":["generateContent"]}]}"#.utf8)
+        check(Gemini.nextPageToken(p1) == "abc" && Gemini.nextPageToken(p2) == nil && Gemini.nextPageToken(Data("junk".utf8)) == nil, "다음 쪽 표시")
+        check(Gemini.usableModels(pages: [p1, p2]) == ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"], "여러 쪽을 합친다")
         check(Gemini.resolve(choice: "gemini-3.8-flash", available: avail) == "gemini-3.8-flash", "직접 고른 모델은 그대로")
         let reply = #"{"candidates":[{"content":{"parts":[{"text":"생각 중","thought":true},{"text":"안녕하세요\n"}]}}]}"#
         check(Gemini.parse(Data(reply.utf8)) == "안녕하세요", "생각 과정은 빼고 번역문만")
@@ -102,10 +132,12 @@ import CoreGraphics
          {"name":"models/gemini-3.8-flash-lite","supportedGenerationMethods":["generateContent"]},
          {"name":"models/gemini-3-flash-preview","supportedGenerationMethods":["generateContent"]},
          {"name":"models/gemini-3.8-flash-image","supportedGenerationMethods":["generateContent"]},
+         {"name":"models/gemini-flash-lite-latest","supportedGenerationMethods":["generateContent"]},
+         {"name":"models/gemini-3.8-flash-preview-tts","supportedGenerationMethods":["generateContent"]},
          {"name":"models/gemini-3.5-pro","supportedGenerationMethods":["generateContent"]},
          {"name":"models/text-embedding-004","supportedGenerationMethods":["embedContent"]}]}
         """#
-        check(Gemini.usableModels(Data(list.utf8)) == ["gemini-3.8-flash", "gemini-3.8-flash-lite", "gemini-2.5-flash"], "쓸 만한 Flash 모델만 새것부터")
+        check(Gemini.usableModels(Data(list.utf8)) == ["gemini-3.8-flash", "gemini-3.8-flash-lite", "gemini-2.5-flash", "gemini-3-flash-preview"], "안정판 새것부터, 시험판은 뒤에. 이미지·음성·별명·Pro 는 뺀다")
         check(Gemini.errorMessage(status: 429, data: Data()).contains("무료 사용량"), "429 는 무료 사용량")
         check(Gemini.errorMessage(status: 403, data: Data()).contains("키"), "403 은 키 문제")
 

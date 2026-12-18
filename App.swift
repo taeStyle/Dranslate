@@ -41,6 +41,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
         Updates.start()
         NSApp.mainMenu = AppDelegate.editMenu()
+        // 모델 목록이 없거나 오래됐으면 조용히 다시 받는다. 목록이 없으면 '자동'이 가장 빠른 모델을 고를 수 없다.
+        if Prefs.modelsStale, GeminiClient.key != nil {
+            Task { do { try await GeminiClient.refreshModels() } catch { GeminiClient.log("models: refresh failed: \(error.localizedDescription)") } }
+        }
         translation = TranslationController()
         bubble = BubbleController()
         bubble.onClick = { [weak self] in
@@ -220,12 +224,17 @@ final class ServiceProvider: NSObject {
 /// 다른 앱을 앞으로 가져오지 않고 맨 위에 뜨는 창. 눌러서 글을 고르거나 복사할 수 있다.
 final class FloatingPanel: NSPanel {
     override var canBecomeKey: Bool { true }
-    override func cancelOperation(_ sender: Any?) { orderOut(nil) }  // Esc 로 닫기
+    override func cancelOperation(_ sender: Any?) { if onEscape?() != true { orderOut(nil) } }  // Esc 로 닫기
+    /// Esc 를 창보다 먼저 받는다. true 를 돌려주면 창을 닫지 않는다(답장 칸만 접을 때).
+    var onEscape: (() -> Bool)?
 
     /// 번역문(글 상자)에 포커스가 있으면 Esc 가 자동 완성으로 먹히므로, 창이 먼저 받아서 닫는다.
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown, event.keyCode == 53,
            event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
+            // 한글·일본어를 조합하는 중이면 Esc 는 입력기 몫
+            if let tv = firstResponder as? NSTextView, tv.hasMarkedText() { super.sendEvent(event); return }
+            if onEscape?() == true { return }
             orderOut(nil)
             if Job.logging { print("CLOSED[esc]"); fflush(stdout) }
             return
@@ -264,6 +273,8 @@ final class FloatingPanel: NSPanel {
         fx.layer?.cornerRadius = radius
         fx.layer?.masksToBounds = true
         let host = NSHostingView(rootView: view)
+        // 창 크기는 앱이 정한다. SwiftUI 가 잰 최소 크기로 창을 키우지 않게(줄 바꿈 글을 좁게 재면 터무니없이 커진다).
+        host.sizingOptions = []
         host.translatesAutoresizingMaskIntoConstraints = false
         fx.addSubview(host)
         NSLayoutConstraint.activate([
@@ -354,6 +365,27 @@ final class Job: ObservableObject {
     @Published var copied: String?
     /// 애플 번역 언어 파일이 없어서 실패했을 때 true.
     @Published var needsLanguageFiles = false
+    /// 내 언어(Mac 언어). 받은 글이 이 언어면 내가 쓴 글을 옮기는 중이므로 답장 쓰기를 숨긴다.
+    /// '번역할 언어'는 번역 창에서 한 번 바꿔도 저장되므로 내 언어로 보지 않는다.
+    @Published var mine = "ko"
+    /// Gemini 키가 있는지. 화면을 그릴 때마다 키체인을 읽지 않도록 번역을 시작할 때 한 번 본다.
+    @Published var hasGemini = false
+
+    // 답장 쓰기. 받은 메시지(source)의 언어(sourceLang)와 말투로 옮겨 복사한다.
+    @Published var replying = false
+    @Published var replyText = ""
+    @Published var replyResult = ""
+    @Published var replyError: String?
+    @Published var replyBusy = false
+    /// 늘면 답장 칸에 포커스를 둔다.
+    @Published var replyFocus = 0
+    /// 답장 칸 글의 너비. 창 크기를 정할 때 같은 너비로 높이를 잰다.
+    @Published var replyWidth: CGFloat = 320
+    private var replySerial = 0
+    private var replyTask: Task<Void, Never>?
+    private var lastSent = ""
+    private var lastSentAt = Date.distantPast
+
     var resized: (() -> Void)?
     private var serial = 0
     private var geminiTask: Task<Void, Never>?
@@ -362,14 +394,17 @@ final class Job: ObservableObject {
         source = text
         sourceLang = detectLanguage(text)
         engine = Prefs.engine
-        target = Languages.effectiveTarget(source: sourceLang, target: Prefs.resolvedTarget,
-                                           mac: Languages.macDefault(Locale.preferredLanguages))
+        mine = Languages.macDefault(Locale.preferredLanguages)
+        hasGemini = GeminiClient.key != nil
+        target = Languages.effectiveTarget(source: sourceLang, target: Prefs.resolvedTarget, mac: mine)
+        resetReply()
         run()
     }
 
     func message(_ text: String) {
         serial += 1
         geminiTask?.cancel()
+        resetReply()
         source = ""; sourceLang = nil; result = ""; busy = false; selection = ""; needsLanguageFiles = false
         error = text
     }
@@ -471,13 +506,95 @@ final class Job: ObservableObject {
     }
 
     func copy(_ which: String) {
-        let s = which == "all" ? result : selection
+        let s = which == "all" ? result : which == "reply" ? replyResult : selection
         guard !s.isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(s, forType: .string)
         copied = which
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + (which == "reply" ? 4 : 1.2)) { [weak self] in
             if self?.copied == which { self?.copied = nil }
+        }
+    }
+
+    // MARK: 답장
+
+    /// 받은 메시지의 언어를 알고, 그 언어가 내 언어와 번역 언어 모두와 다르고, 번역이 끝났고, Gemini 키가 있을 때만 답장을 쓸 수 있다.
+    /// 말투를 맞추려면 AI 가 필요해서 답장은 늘 Gemini 로 옮긴다.
+    var canReply: Bool {
+        guard !source.isEmpty, let l = sourceLang, l != target, l != mine, !busy, error == nil, !result.isEmpty else { return false }
+        return hasGemini
+    }
+
+    func toggleReply() {
+        if replying { closeReply(); return }
+        replying = true
+        replyFocus += 1
+        resized?()
+    }
+
+    /// 답장 칸만 접는다. 쓰던 글은 남겨 두어 다시 열면 이어 쓸 수 있다.
+    func closeReply() {
+        cancelReply()
+        replying = false
+        resized?()
+    }
+
+    /// Esc: 쓰던 답장이 있으면 첫 Esc 는 답장 칸만 접는다. 실수로 날리지 않게.
+    func escape() -> Bool {
+        guard replying, !replyText.isEmpty else { return false }
+        closeReply()
+        return true
+    }
+
+    /// 새 글을 번역하거나 창을 닫으면 답장은 처음부터.
+    private func resetReply() {
+        cancelReply()
+        replying = false
+        replyText = ""; replyResult = ""; replyError = nil; lastSent = ""
+        if copied == "reply" { copied = nil }
+    }
+
+    private func cancelReply() {
+        replySerial += 1
+        replyTask?.cancel()
+        replyTask = nil
+        replyBusy = false
+    }
+
+    func sendReply() {
+        let text = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard replying, !text.isEmpty, let to = sourceLang else { return }
+        // 입력기 때문에 같은 Enter 가 두 번 와도 한 번만
+        if text == lastSent, Date().timeIntervalSince(lastSentAt) < 0.8 { return }
+        lastSent = text; lastSentAt = Date()
+
+        cancelReply()
+        let my = replySerial
+        let replyTo = source
+        replyResult = ""; replyError = nil; replyBusy = true
+        if copied == "reply" { copied = nil }
+        resized?()
+        replyTask = Task {
+            do {
+                // 받은 메시지를 함께 보내 그 말투(격식, 반말·존댓말)에 맞춘다
+                let r = try await GeminiClient.translate(text, to: to, replyTo: replyTo) { [weak self] partial in
+                    guard let self, my == self.replySerial else { return }
+                    self.replyResult = partial
+                    if Date().timeIntervalSince(self.lastResize) > 0.2 { self.lastResize = Date(); self.resized?() }
+                }
+                guard my == replySerial else { return }
+                replyResult = r.trimmingCharacters(in: .whitespacesAndNewlines)
+                replyBusy = false
+                if Job.logging { print("REPLY[\(to)]: \(replyResult)"); fflush(stdout) }
+                // 채팅 창에 바로 붙여 넣을 수 있게 복사해 둔다(붙여 넣기는 사용자가 한다)
+                copy("reply")
+                resized?()
+            } catch {
+                guard my == replySerial, !Task.isCancelled else { return }
+                replyError = error.localizedDescription
+                replyBusy = false
+                resized?()
+            }
         }
     }
 }
@@ -496,6 +613,7 @@ final class TranslationController {
     init() {
         panel.setContent(TranslationView(job: job, close: { [weak self] in self?.panel.orderOut(nil) }), radius: 12)
         job.resized = { [weak self] in self?.layout() }
+        panel.onEscape = { [weak self] in self?.job.escape() ?? false }
     }
 
     func show(_ g: Grab) {
@@ -521,8 +639,36 @@ final class TranslationController {
         let vf = screen.visibleFrame
         let size = Placement.size(textWidth: Self.width(text), textHeight: { Self.height(text, width: $0) },
                                   chrome: Self.chrome + (job.error != nil ? 34 : 0), padding: Self.padding, screen: vf)
-        let o = Placement.origin(size: size, beside: anchor, pointer: pointer, screen: vf)
-        panel.setFrame(CGRect(origin: o, size: size), display: true)
+        guard job.replying, panel.isVisible else {
+            let o = Placement.origin(size: size, beside: anchor, pointer: pointer, screen: vf)
+            panel.setFrame(CGRect(origin: o, size: size), display: true)
+            return
+        }
+        // 답장 칸 높이만큼 키운다. 답장 칸이 있으면 화면의 60% 까지 쓴다. 넘치면 위의 번역문이 스크롤된다.
+        let max = Swift.max(Placement.maxSize(screen: vf).height, (vf.height * 0.6).rounded())
+        let w = size.width - Self.padding * 2
+        if job.replyWidth != w { job.replyWidth = w }
+        let h = Swift.min(size.height + replyHeight(width: w), max)
+        // 이미 떠 있는 창은 그 자리에 둔다(사용자가 옮겼을 수 있다). 아래가 화면을 넘으면 위로 올린다.
+        let top = Swift.min(panel.frame.maxY, vf.maxY)
+        let y = Swift.max(vf.minY, top - h)
+        panel.setFrame(CGRect(x: panel.frame.minX, y: y, width: size.width, height: Swift.min(h, top - vf.minY)), display: true)
+    }
+
+    /// 답장 칸(ReplyPanel)의 높이. TranslationView.reply 와 맞춘다.
+    private func replyHeight(width: CGFloat) -> CGFloat {
+        let small = NSFont.systemFont(ofSize: 12)
+        func lines(_ s: String, _ font: NSFont, _ w: CGFloat) -> CGFloat {
+            NSAttributedString(string: s.isEmpty ? " " : s, attributes: [.font: font])
+                .boundingRect(with: CGSize(width: w, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin]).height
+        }
+        var h: CGFloat = 1 + 10 + 10                                               // 선과 위 여백, 아래 여백
+        h += lines(TranslationView.replyHint(job), small, width) + 6               // 안내
+        h += Swift.min(Swift.max(Self.height(job.replyText, width: width - 10), 18), 100) + 10  // 입력 칸
+        h += 8 + 22                                                                // 단추 줄
+        if let e = job.replyError { h += 8 + lines(e, small, width) }
+        if !job.replyResult.isEmpty { h += 8 + Swift.min(Self.height(job.replyResult, width: width), 140) }
+        return h.rounded(.up)
     }
 
     static var attributes: [NSAttributedString.Key: Any] {
@@ -561,6 +707,12 @@ struct TranslationView: View {
                 .padding(.horizontal, TranslationController.padding)
                 .padding(.vertical, 12)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            if job.replying {
+                reply
+                    .padding(.horizontal, TranslationController.padding)
+                    .padding(.bottom, 10)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             footer
         }
         .id(language)
@@ -631,14 +783,21 @@ struct TranslationView: View {
     // 아래 줄: 어떤 번역을 썼는지, 다른 번역으로 다시 보기
     private var footer: some View {
         HStack(spacing: 8) {
-            Text(job.engine == .apple ? T("애플 번역", "Apple Translation") : "Gemini · \(GeminiClient.model)")
+            // 번역 중이거나 끝났으면 실제로 쓴 모델(늦어서 바꿨을 수 있다)
+            Text(job.engine == .apple ? T("애플 번역", "Apple Translation") : "Gemini · \(GeminiClient.lastModel ?? GeminiClient.model)")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
             Spacer()
+            if job.replying || job.canReply {
+                Button(job.replying ? T("답장 닫기", "Close reply") : T("답장 쓰기", "Reply")) { job.toggleReply() }
+                    .help(T("답장을 쓰면 받은 메시지의 언어와 말투로 옮겨요", "Write a reply and get it in the sender's language and tone"))
+            }
             if !job.source.isEmpty && !job.busy {
                 if job.engine == .gemini {
                     Button(T("애플 번역으로 보기", "Try Apple Translation")) { job.switchEngine(.apple) }
-                } else if GeminiClient.key != nil {
+                } else if job.hasGemini {
                     Button(T("Gemini로 보기", "Try Gemini")) { job.switchEngine(.gemini) }
                 }
             }
@@ -647,6 +806,114 @@ struct TranslationView: View {
         .font(.system(size: 11))
         .padding(.horizontal, 12)
         .frame(height: 30)
+    }
+}
+
+extension TranslationView {
+    static func replyHint(_ job: Job) -> String {
+        let to = job.sourceLang.map { Languages.name($0, ui: Lang.korean ? "ko" : "en") } ?? ""
+        return T("답장을 쓰고 Return을 누르면 \(to)로 옮겨 복사해요 (줄 바꿈은 Shift+Return)",
+                 "Write a reply and press Return to translate it into \(to) and copy it (Shift+Return for a new line)")
+    }
+
+    // 답장 쓰기: 내가 쓴 답장을 받은 메시지의 언어로 옮긴다.
+    @ViewBuilder var reply: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Divider().padding(.bottom, 10)
+            Text(Self.replyHint(job))
+                .font(.system(size: 12)).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.bottom, 6)
+            ReplyField(text: $job.replyText, focus: job.replyFocus, onSend: { job.sendReply() })
+                .frame(height: min(max(TranslationController.height(job.replyText, width: job.replyWidth - 10), 18), 100) + 10)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor).opacity(0.6)))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.3)))
+            HStack(spacing: 10) {
+                Button(T("옮기기", "Translate")) { job.sendReply() }
+                    .disabled(job.replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || job.replyBusy)
+                if job.replyBusy && job.replyResult.isEmpty {
+                    ProgressView().controlSize(.mini)
+                    Text(T("옮기는 중…", "Translating…")).font(.system(size: 12)).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if !job.replyResult.isEmpty && !job.replyBusy {
+                    Button { job.copy("reply") } label: {
+                        Text(job.copied == "reply" ? T("복사됨 · 채팅 창에 ⌘V", "Copied · ⌘V in your chat") : T("다시 복사", "Copy again"))
+                    }
+                }
+            }
+            .controlSize(.small)
+            .frame(height: 22)
+            .padding(.top, 8)
+            if let e = job.replyError {
+                Text(e).font(.system(size: 12)).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 8)
+            }
+            if !job.replyResult.isEmpty {
+                SelectableText(text: job.replyResult, selection: .constant(""))
+                    .frame(height: min(TranslationController.height(job.replyResult, width: job.replyWidth), 140))
+                    .padding(.top, 8)
+            }
+        }
+    }
+}
+
+/// 답장 입력 칸. Return 은 옮기기, Shift+Return(또는 Option+Return)은 줄 바꿈.
+struct ReplyField: NSViewRepresentable {
+    @Binding var text: String
+    let focus: Int
+    let onSend: () -> Void
+
+    func makeCoordinator() -> Coord { Coord(self) }
+
+    final class Coord: NSObject, NSTextViewDelegate {
+        var parent: ReplyField
+        var focused = 0
+        init(_ p: ReplyField) { parent = p }
+        func textDidChange(_ n: Notification) {
+            guard let tv = n.object as? NSTextView else { return }
+            parent.text = tv.string
+        }
+        func textView(_ tv: NSTextView, doCommandBy sel: Selector) -> Bool {
+            guard sel == #selector(NSResponder.insertNewline(_:)) else { return false }
+            if NSApp.currentEvent?.modifierFlags.contains(.shift) == true {
+                tv.insertNewlineIgnoringFieldEditor(nil)
+                return true
+            }
+            // 입력기가 마지막 글자를 넣은 다음에 옮긴다
+            let send = parent.onSend
+            DispatchQueue.main.async { send() }
+            return true
+        }
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let sv = NSTextView.scrollableTextView()
+        sv.drawsBackground = false
+        sv.hasVerticalScroller = true
+        sv.autohidesScrollers = true
+        let tv = sv.documentView as! NSTextView
+        tv.isRichText = false
+        tv.allowsUndo = true
+        tv.drawsBackground = false
+        tv.font = TranslationController.bodyFont
+        tv.textContainerInset = NSSize(width: 4, height: 5)
+        tv.textContainer?.lineFragmentPadding = 0
+        tv.isAutomaticQuoteSubstitutionEnabled = false
+        tv.delegate = context.coordinator
+        tv.string = text
+        return sv
+    }
+
+    func updateNSView(_ sv: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        let tv = sv.documentView as! NSTextView
+        if tv.string != text, !tv.hasMarkedText() { tv.string = text }
+        if context.coordinator.focused != focus {
+            context.coordinator.focused = focus
+            DispatchQueue.main.async { tv.window?.makeFirstResponder(tv) }
+        }
     }
 }
 
@@ -721,6 +988,7 @@ struct SettingsView: View {
     @State private var keyState = ""
     @State private var checking = false
     @State private var models = Prefs.geminiModels
+    @State private var modelState = ""
     @State private var trusted = SelectionReader.trusted
     @State private var login = SMAppService.mainApp.status == .enabled
     private let tick = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
@@ -830,14 +1098,47 @@ struct SettingsView: View {
         if !keyState.isEmpty { Text(keyState).font(.caption).foregroundStyle(.secondary) }
         Link(T("Gemini 키 무료로 받기 (Google AI Studio) ↗", "Get a free Gemini key (Google AI Studio) ↗"), destination: URL(string: Gemini.keyPage)!)
             .font(.callout)
-        Picker(T("모델", "Model"), selection: $model) {
-            Text(T("자동: 가장 빠른 모델 (추천)", "Auto: fastest model (recommended)")).tag(Gemini.auto)
-            ForEach(models.filter { !$0.contains("latest") }, id: \.self) { Text($0).tag($0) }
+        HStack {
+            Picker(T("모델", "Model"), selection: $model) {
+                Text(T("자동: 가장 빠른 모델 (추천)", "Auto: fastest model (recommended)")).tag(Gemini.auto)
+                Text(T("늘 최신 Flash-Lite", "Always the newest Flash-Lite") + " (\(Gemini.defaultModel))").tag(Gemini.defaultModel)
+                ForEach(models.filter { !$0.contains("latest") }, id: \.self) {
+                    Text(Gemini.isPreview($0) ? $0 + T(" (시험판)", " (preview)") : $0).tag($0)
+                }
+                if model != Gemini.auto, model != Gemini.defaultModel, !models.contains(model) { Text(model).tag(model) }
+            }
+            Button(T("목록 새로고침", "Refresh list")) { Task { await refreshModels() } }
+                .disabled(checking || GeminiClient.key == nil)
         }
+        Text(modelState.isEmpty ? modelSummary : modelState)
+            .font(.caption).foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .trailing)
         Text(T("Gemini를 쓰면 고른 글이 구글로 보내져요. 무료로 쓰는 동안에는 구글이 그 글을 서비스 개선에 쓸 수 있으니, 비밀이 담긴 글은 애플 번역으로 보세요. 키는 이 맥의 키체인에만 저장돼요.",
                "With Gemini, the text you select is sent to Google. On the free tier Google may use it to improve its services, so use Apple Translation for private text. Your key is stored only in this Mac's Keychain."))
             .font(.caption).foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
+            // 목록을 아직 못 받았으면 Gemini 설정을 열 때 받아 온다
+            .task { if models.isEmpty, GeminiClient.key != nil { await refreshModels() } }
+    }
+
+    private var modelSummary: String {
+        let auto = Gemini.resolve(choice: Gemini.auto, available: models)
+        return models.isEmpty ? T("모델 목록을 아직 받지 못했어요.", "The model list hasn't been loaded yet.")
+            : T("모델 \(models.count)개 · 자동이면 \(auto)", "\(models.count) models · Auto uses \(auto)")
+    }
+
+    /// 저장된 키로 모델 목록을 다시 받는다.
+    @MainActor private func refreshModels() async {
+        guard !checking else { return }
+        checking = true
+        modelState = T("모델 목록을 받는 중…", "Loading the model list…")
+        do {
+            if let list = try await GeminiClient.refreshModels() { models = list }
+            modelState = ""
+        } catch {
+            modelState = error.localizedDescription
+        }
+        checking = false
     }
 
     private func saveKey() {
@@ -853,7 +1154,9 @@ struct SettingsView: View {
                 let list = try await GeminiClient.check(key: k)
                 Keychain.set("gemini", k)
                 Prefs.geminiModels = list
+                Prefs.modelsCheckedAt = Date()
                 models = list
+                modelState = ""
                 keyState = T("연결됐어요. 이제 Gemini로 번역해요.", "Connected. Translations now use Gemini.")
             } catch {
                 keyState = error.localizedDescription

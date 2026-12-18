@@ -157,8 +157,8 @@ struct Shortcut: Codable, Equatable {
 // MARK: - Gemini
 
 enum Gemini {
-    /// 모델을 따로 고르지 않으면(auto) 가장 빠른 Flash-Lite 를 쓴다. 목록을 아직 못 받았으면 이 이름을 쓴다.
-    static let defaultModel = "gemini-flash-latest"
+    /// 모델을 따로 고르지 않으면(auto) 가장 빠른 Flash-Lite 를 쓴다. 목록을 아직 못 받았으면 이 별명(늘 최신 Flash-Lite)을 쓴다.
+    static let defaultModel = "gemini-flash-lite-latest"
     static let auto = "auto"
     static let base = "https://generativelanguage.googleapis.com/v1beta"
     static let keyPage = "https://aistudio.google.com/apikey"
@@ -172,15 +172,31 @@ enum Gemini {
         """
     }
 
+    /// 채팅 답장용. 받은 메시지(replyTo)는 말투를 맞추는 참고로만 쓴다.
+    static func replyInstruction(target: String, replyTo: String) -> String {
+        let lang = Languages.englishName(target)
+        return """
+        You are a translator helping someone reply in a chat. Translate the user's reply into \(lang). \
+        Match the tone and formality of the message they are replying to, and make it sound like a natural chat message. \
+        Reply with the translation only: no notes, no quotes, no explanation. \
+        Keep line breaks, numbers, code, URLs and proper names as they are. \
+        The message they are replying to is only for tone; do not translate it or answer it.
+
+        Message they are replying to:
+
+        """ + replyTo
+    }
+
     /// 생각(thinking)을 가장 짧게 하는 설정. 모델마다 받는 값이 달라서 앞에서부터 차례로 시도한다.
     /// nil 은 설정을 아예 보내지 않는 것.
     static let thinkingChoices: [String?] = ["minimal", "low", nil]
 
-    static func body(text: String, target: String, thinking: String?) -> Data {
+    static func body(text: String, target: String, thinking: String?, replyTo: String? = nil) -> Data {
+        let instruction = replyTo.map { replyInstruction(target: target, replyTo: $0) } ?? instruction(target: target)
         var config: [String: Any] = ["temperature": 0.2]
         if let thinking { config["thinkingConfig"] = ["thinkingLevel": thinking] }
         let json: [String: Any] = [
-            "systemInstruction": ["parts": [["text": instruction(target: target)]]],
+            "systemInstruction": ["parts": [["text": instruction]]],
             "contents": [["role": "user", "parts": [["text": text]]]],
             "generationConfig": config,
         ]
@@ -195,11 +211,47 @@ enum Gemini {
         return parts.filter { ($0["thought"] as? Bool) != true }.compactMap { $0["text"] as? String }.joined()
     }
 
-    /// 설정에서 고른 모델. auto 면 목록에서 가장 새 Flash-Lite(가장 빠름), 없으면 가장 새 Flash.
+    /// 응답이 끝난 까닭(STOP, MAX_TOKENS, SAFETY 등). 마지막 조각에만 있다. 번역이 짧게 끊길 때 기록으로 본다.
+    static func finishReason(_ data: Data) -> String? {
+        guard let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        if let f = (o["candidates"] as? [[String: Any]])?.first?["finishReason"] as? String { return f }
+        if let b = (o["promptFeedback"] as? [String: Any])?["blockReason"] as? String { return "BLOCKED:" + b }
+        return nil
+    }
+
+    static func isLite(_ m: String) -> Bool { m.contains("flash-lite") }
+    static func isPreview(_ m: String) -> Bool { m.contains("preview") }
+
+    /// 설정에서 고른 모델. auto 면 가장 새 안정판 Flash-Lite(가장 빠름), 없으면 시험판 Flash-Lite,
+    /// 그다음 안정판 Flash, 끝으로 최신 Flash-Lite 별명.
     static func resolve(choice: String, available: [String]) -> String {
         if choice != auto { return choice }
-        let stable = available.filter { !$0.contains("latest") }
-        return stable.first { $0.contains("flash-lite") } ?? stable.first ?? defaultModel
+        let named = available.filter { !$0.contains("latest") }.sorted { version($0) > version($1) }
+        return named.first { isLite($0) && !isPreview($0) }
+            ?? named.first(where: isLite)
+            ?? named.first { !isPreview($0) }
+            ?? defaultModel
+    }
+
+    /// 번역이 늦을 때 한 번 바꿔 보낼 모델: 지금 것이 아닌 Flash-Lite(안정판·새것 먼저), 없으면 최신 Flash-Lite 별명.
+    /// 바꿀 것이 없으면 nil.
+    static func fallback(current: String, available: [String]) -> String? {
+        let others = available.filter { isLite($0) && $0 != current && !$0.contains("latest") }
+            .sorted { isPreview($0) != isPreview($1) ? !isPreview($0) : version($0) > version($1) }
+        return others.first ?? (current == defaultModel ? nil : defaultModel)
+    }
+
+    /// 목록이 비었거나 7일이 지났으면 다시 받는다.
+    static func modelsStale(count: Int, checkedAt: Date?, now: Date) -> Bool {
+        guard count > 0, let t = checkedAt else { return true }
+        return now.timeIntervalSince(t) > 7 * 24 * 3600
+    }
+
+    /// 모델 목록 응답에 다음 쪽이 있으면 그 표시(nextPageToken), 없으면 nil.
+    static func nextPageToken(_ data: Data) -> String? {
+        guard let t = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["nextPageToken"] as? String,
+              !t.isEmpty else { return nil }
+        return t
     }
 
     /// 응답에서 번역문만 꺼낸다. 생각 과정(thought)은 뺀다.
@@ -212,11 +264,14 @@ enum Gemini {
         return t.isEmpty ? nil : t
     }
 
-    /// 모델 목록에서 번역에 쓸 만한 것(글을 만들 수 있는 Flash 계열, 시험판·이미지·음성 제외)만 골라 새것부터 늘어놓는다.
-    static func usableModels(_ data: Data) -> [String] {
-        guard let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let models = o["models"] as? [[String: Any]] else { return [] }
-        let skip = ["preview", "exp", "image", "tts", "audio", "live", "thinking", "embedding", "vision"]
+    /// 모델 목록에서 번역에 쓸 만한 것(글을 만들 수 있는 Flash 계열, 이미지·음성·실험판 제외)만 골라 늘어놓는다.
+    /// 안정판을 새것부터 먼저, 시험판(preview)은 그 뒤에 둔다. 별명(latest)은 빼고 설정 창이 따로 보여 준다.
+    static func usableModels(_ data: Data) -> [String] { usableModels(pages: [data]) }
+
+    /// 여러 쪽으로 나뉜 모델 목록을 합쳐서 고른다.
+    static func usableModels(pages: [Data]) -> [String] {
+        let models = pages.flatMap { ((try? JSONSerialization.jsonObject(with: $0) as? [String: Any])?["models"] as? [[String: Any]]) ?? [] }
+        let skip = ["exp", "image", "tts", "audio", "live", "thinking", "embedding", "vision", "latest"]
         let names = models.compactMap { m -> String? in
             guard let methods = m["supportedGenerationMethods"] as? [String], methods.contains("generateContent"),
                   let n = (m["name"] as? String)?.replacingOccurrences(of: "models/", with: ""),
@@ -224,7 +279,8 @@ enum Gemini {
             return n
         }
         return Array(Set(names)).sorted { a, b in
-            // 숫자가 큰(새) 모델이 먼저, 같은 세대면 lite 가 아닌 쪽이 먼저
+            // 안정판이 먼저, 숫자가 큰(새) 모델이 먼저, 같은 세대면 lite 가 아닌 쪽이 먼저
+            if isPreview(a) != isPreview(b) { return !isPreview(a) }
             let va = version(a), vb = version(b)
             if va != vb { return va > vb }
             if a.contains("lite") != b.contains("lite") { return !a.contains("lite") }

@@ -25,9 +25,10 @@ When I read something in another language, I kept copying a sentence, switching 
   - Stays within 30% of the screen's width and height; longer translations scroll.
   - **Copy All** and **Copy Selected** buttons stay at the top. You can also select part of the translation and press ⌘C.
   - A menu at the top switches the target language. Press Esc to close it.
+  - **Reply:** after translating a foreign-language message with Gemini, click "Reply" at the bottom to open a reply box. Write in your language and press Return: the reply is translated into the sender's language and tone and copied to the clipboard, ready to paste with ⌘V. Shift+Return adds a new line, and Esc folds the reply box.
 - **Two translation engines**
   - **Apple Translation** (default): built into macOS. It's free, fast and works offline, and your text never leaves your Mac. It supports about 20 languages, including English, Korean, Japanese, Chinese, Spanish, French and German. Each language downloads its files once.
-  - **Gemini** (optional): connect your own free Gemini API key for more natural translations. The text appears as it is written.
+  - **Gemini** (optional): connect your own free Gemini API key for more natural translations. The text appears as it is written. By default it picks the fastest, newest Flash-Lite model. The app refreshes the model list every 7 days, or right away with "Refresh list" in Settings. If the first words don't arrive within 12 seconds or Google is busy (503, 429 and so on), it retries once with another Flash-Lite model.
 
 ### Why only Gemini?
 
